@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset=utf-8>
+<meta name=color-scheme content="light dark">
+<meta name=viewport content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+
+<style>
+    html, body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        overscroll-behavior: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+        -webkit-tap-highlight-color: transparent;
+    }
+    input, textarea {
+        -webkit-user-select: text;
+        user-select: text;
+    }
+</style>
+
+<script type=module>
+    const { start } = await import(location.pathname.replace(/\.html$/, ".js"));
+    await start(document.body);
+    document.querySelector("canvas")?.focus();
+</script>
