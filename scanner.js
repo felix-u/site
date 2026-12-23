@@ -26,15 +26,14 @@ const string_from_memory = (memory, pointer, count) => new TextDecoder().decode(
 const imports_for_every_thread = (memory, main_time_origin, frame_request, console_write) => ({
     js_frame_request: frame_request,
     js_performance_now: () => performance.timeOrigin + performance.now() - main_time_origin,
-    js_local_milliseconds_since_epoch: () => {
-        const now = new Date();
-        return now.getTime() - now.getTimezoneOffset() * 60000;
-    },
+    js_cross_origin_isolated: () => globalThis.crossOriginIsolated,
+    js_date_get_timezone_offset: date => new Date(date).getTimezoneOffset(),
+    js_date_now: () => Date.now(),
+    js_navigator_hardware_concurrency: () => navigator.hardwareConcurrency,
     os_exit_js: code => {
         throw new Error(`os_exit(${code})`);
     },
     os_write_console_js: (pointer, count) => console_write(string_from_memory(memory, pointer, count)),
-    thread_processor_count_js: () => memory_is_shared(memory) ? (navigator.hardwareConcurrency ?? 1) : 1,
 });
 
 const lane_thread_run = ({ module, memory, main_time_origin, thread, tls, stack_top }) => {
@@ -55,7 +54,6 @@ const lane_thread_run = ({ module, memory, main_time_origin, thread, tls, stack_
     }
 };
 
-// NOTE(felix): The render side owns the WebGL context and the wasm instance that runs frames. It talks to the page side only through messages, so it runs the same in a worker (with an OffscreenCanvas, which iOS presents at 120 Hz) and on the main thread.
 const render_side_start = async ({ canvas, main_time_origin, viewport, preferences, post }) => {
     const console_write = text => {
         console.log(text);
@@ -79,7 +77,6 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
         post({ kind: "fatal", text: "This program needs WebGL2, which is not available in this browser." });
         return null;
     }
-    gl.getExtension("EXT_color_buffer_float");
 
     let wasm = null;
     const memory_u8 = () => new Uint8Array(memory.buffer);
@@ -115,6 +112,38 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
         destroy(gl_objects[id]);
         gl_objects[id] = null;
     };
+    let gl_buffer_that_exists_until_lost = null;
+    let gl_program_while_lost = null;
+    let gl_shader_while_lost = null;
+    let camera_frame = null;
+    let camera_frame_write_is_checked = false;
+    const camera_read = { framebuffer: null, pack_buffer: null, pack_buffer_byte_count: 0, part_channel: new MessageChannel(), part_waits_for_frame: false };
+    const gl_start = () => {
+        gl.getExtension("EXT_color_buffer_float");
+        gl_objects.length = 1;
+        gl_uniform_locations.length = 1;
+        gl_buffer_that_exists_until_lost = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl_buffer_that_exists_until_lost);
+        gl_program_while_lost = gl.createProgram();
+        gl_shader_while_lost = gl.createShader(gl.VERTEX_SHADER);
+        camera_read.framebuffer = gl.createFramebuffer();
+        camera_read.pack_buffer = gl.createBuffer();
+        camera_read.pack_buffer_byte_count = 0;
+    };
+    gl_start();
+    let platform_is_started = false;
+    canvas.addEventListener("webglcontextlost", e => e.preventDefault());
+    canvas.addEventListener("webglcontextrestored", () => {
+        gl_start();
+        if (platform_is_started) {
+            try {
+                wasm.instance.exports.platform__on_gpu_restored();
+            } catch (error) {
+                error_send(`${error}\n${error.stack ?? ""}`);
+            }
+            frame_request();
+        }
+    });
     const GL_FLOAT = 0x1406;
     const GL_HALF_FLOAT = 0x140B;
     const GL_UNSIGNED_SHORT = 0x1403;
@@ -161,8 +190,8 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
         glClear: mask => gl.clear(mask),
         glClearColor: (red, green, blue, alpha) => gl.clearColor(red, green, blue, alpha),
         glCompileShader: shader => gl.compileShader(gl_objects[shader]),
-        glCreateProgram: () => gl_object_add(gl.createProgram()),
-        glCreateShader: type => gl_object_add(gl.createShader(type)),
+        glCreateProgram: () => gl_object_add(gl.createProgram() ?? gl_program_while_lost),
+        glCreateShader: type => gl_object_add(gl.createShader(type) ?? gl_shader_while_lost),
         glCullFace: mode => gl.cullFace(mode),
         glDebugMessageCallbackKHR: () => {},
         glDeleteBuffers: (count, pointer) => gl_delete(count, pointer, object => gl.deleteBuffer(object)),
@@ -249,35 +278,53 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
         glViewport: (x, y, width, height) => gl.viewport(x, y, width, height),
     };
 
-    // NOTE(felix): Safari holds requestAnimationFrame to 60 Hz, also in workers, but presents an OffscreenCanvas frame as soon as a task ends. So a worker paces frames with timers.
     const renders_in_worker = typeof WorkerGlobalScope !== "undefined";
     const WORKER_FRAME_INTERVAL_MILLISECONDS = 1000 / 120;
     let frame_is_scheduled = false;
     let frame_timer = 0;
     let frame_start_time = -Infinity;
     let frame_wanted_time = 0;
+    let display_refresh_time = -Infinity;
+    const frame_channel = renders_in_worker ? new MessageChannel() : null;
+    if (renders_in_worker) frame_channel.port1.onmessage = () => frame();
+    const frame_send = () => frame_channel.port2.postMessage(0);
     const frame_request = () => {
         if (!frame_is_scheduled && !has_failed) {
             frame_is_scheduled = true;
             const now = performance.now();
-            frame_wanted_time = Math.max(now, frame_start_time + WORKER_FRAME_INTERVAL_MILLISECONDS);
-            if (renders_in_worker) setTimeout(frame, frame_wanted_time - now);
+            const DISPLAY_REFRESH_AGE_MILLISECONDS_MAX = 100;
+            const FRAME_DELAY_AFTER_REFRESH_MILLISECONDS = 1;
+            const display_refresh_is_known = now - display_refresh_time < DISPLAY_REFRESH_AGE_MILLISECONDS_MAX;
+            if (display_refresh_is_known) {
+                const first_slot_time = display_refresh_time + FRAME_DELAY_AFTER_REFRESH_MILLISECONDS;
+                const earliest_time = Math.max(now, frame_wanted_time + 0.5 * WORKER_FRAME_INTERVAL_MILLISECONDS);
+                const slot_index = Math.ceil((earliest_time - first_slot_time) / WORKER_FRAME_INTERVAL_MILLISECONDS);
+                frame_wanted_time = first_slot_time + slot_index * WORKER_FRAME_INTERVAL_MILLISECONDS;
+            } else frame_wanted_time = Math.max(now, frame_start_time + WORKER_FRAME_INTERVAL_MILLISECONDS);
+            const delay = frame_wanted_time - now;
+            if (renders_in_worker && delay < 1) frame_send();
+            else if (renders_in_worker) setTimeout(frame_send, delay);
             else requestAnimationFrame(frame);
         }
     };
     const page_call = (name, ...args) => post({ kind: "call", name, args });
+    const camera_frame_release = direct_has_failed => {
+        if (camera_frame !== null) {
+            camera_frame.close();
+            camera_frame = null;
+            post({ kind: "camera_frame_used", pixels: null, direct_has_failed });
+        }
+    };
 
     const FRAME_GAP_FOR_ANIMATION_MILLISECONDS = 50;
-    const IDLE_MILLISECONDS_TO_END_ANIMATION = 300;
-    const FRAME_RATE_WINDOW_MILLISECONDS = 500;
+    const IDLE_MILLISECONDS_TO_END_ANIMATION = 100;
+    let presented_frame_count = 0;
+    let presented_frame_time = -Infinity;
     let consecutive_frame_count = 0;
     let animation_is_reported = false;
     let animation_end_timer = 0;
-    let frame_rate_window_start_time = 0;
-    let frame_rate_window_frame_count = 0;
-    const frame_statistics = { camera_path: "none", work_milliseconds_sum: 0, work_milliseconds_largest: 0, lateness_milliseconds_sum: 0, camera_milliseconds_sum: 0, camera_frame_count: 0 };
-    const frame_timing_note = now => {
-        const is_consecutive = now - frame_start_time < FRAME_GAP_FOR_ANIMATION_MILLISECONDS;
+    const presented_frame_note = now => {
+        const is_consecutive = now - presented_frame_time < FRAME_GAP_FOR_ANIMATION_MILLISECONDS;
         consecutive_frame_count = is_consecutive ? consecutive_frame_count + 1 : 0;
         if (consecutive_frame_count >= 3 && !animation_is_reported) {
             animation_is_reported = true;
@@ -288,32 +335,8 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
             if (animation_is_reported) page_call("display_high_rate_set", false);
             animation_is_reported = false;
         }, IDLE_MILLISECONDS_TO_END_ANIMATION);
-
-        frame_rate_window_frame_count += 1;
-        const window_milliseconds = now - frame_rate_window_start_time;
-        if (window_milliseconds >= FRAME_RATE_WINDOW_MILLISECONDS) {
-            const frame_count = Math.max(frame_rate_window_frame_count, 1);
-            page_call("frame_rate_show", {
-                frames_per_second: Math.round(frame_rate_window_frame_count * 1000 / window_milliseconds),
-                renders_in_worker,
-                work_milliseconds_average: frame_statistics.work_milliseconds_sum / frame_count,
-                work_milliseconds_largest: frame_statistics.work_milliseconds_largest,
-                lateness_milliseconds_average: frame_statistics.lateness_milliseconds_sum / frame_count,
-                camera_milliseconds_average: frame_statistics.camera_milliseconds_sum / Math.max(frame_statistics.camera_frame_count, 1),
-                camera_frames_per_second: Math.round(frame_statistics.camera_frame_count * 1000 / window_milliseconds),
-                camera_path: frame_statistics.camera_path,
-            });
-            frame_statistics.work_milliseconds_sum = 0;
-            frame_statistics.work_milliseconds_largest = 0;
-            frame_statistics.lateness_milliseconds_sum = 0;
-            frame_statistics.camera_milliseconds_sum = 0;
-            frame_statistics.camera_frame_count = 0;
-            frame_rate_window_start_time = now;
-            frame_rate_window_frame_count = 0;
-        }
-        frame_start_time = now;
+        presented_frame_time = now;
     };
-    // NOTE(felix): A browser starts a worker only while the main thread is idle, and the main thread can not block in wasm, so it would spin forever waiting on lanes that never start. Frames wait until every lane runs.
     let lane_started_count = 0;
     let lane_ready_count = 0;
 
@@ -321,33 +344,102 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
         memory,
         ...gl_imports,
         ...imports_for_every_thread(memory, main_time_origin, frame_request, console_write),
-        thread_start_js: (thread, tls, stack_top) => {
+        js_thread_start: (thread, tls, stack_top) => {
             lane_started_count += 1;
             post({ kind: "lane_start", lane: { kind: "lane", module: wasm.module, memory, main_time_origin, thread, tls, stack_top } });
-            return 1;
+            return true;
         },
         js_page_background_set: color => page_call("page_background_set", color),
+        js_camera_frame_write_to_texture: texture => {
+            let write_ok = false;
+            try {
+                if (!camera_frame_write_is_checked) gl.getError();
+                gl.bindTexture(gl.TEXTURE_2D, gl_objects[texture]);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, camera_frame);
+                write_ok = camera_frame_write_is_checked || gl.getError() === gl.NO_ERROR;
+                camera_frame_write_is_checked = write_ok;
+            } catch (error) {
+                console.warn("camera frame upload failed:", error);
+            }
+            const direct_has_failed = !write_ok && !gl.isContextLost();
+            camera_frame_release(direct_has_failed);
+            return write_ok ? 1 : 0;
+        },
+        js_camera_image_read_start: (texture, width, height, pointer) => {
+            const byte_count = width * height * 4;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, camera_read.framebuffer);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl_objects[texture], 0);
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, camera_read.pack_buffer);
+            if (camera_read.pack_buffer_byte_count !== byte_count) {
+                gl.bufferData(gl.PIXEL_PACK_BUFFER, byte_count, gl.STREAM_READ);
+                camera_read.pack_buffer_byte_count = byte_count;
+            }
+            gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl.flush();
+            const pack_buffer = camera_read.pack_buffer;
+            const READ_PART_BYTE_COUNT_MAX = 2 * 1024 * 1024;
+            const READ_PART_MILLISECONDS_BEFORE_FRAME = 2.5;
+            let read_byte_count = 0;
+            const read_finish = () => {
+                try {
+                    const context_was_lost = fence === null || gl.isContextLost() || pack_buffer !== camera_read.pack_buffer;
+                    const status = context_was_lost ? gl.WAIT_FAILED : gl.clientWaitSync(fence, 0, 0);
+                    const is_done = status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED;
+                    const milliseconds_until_frame = frame_wanted_time - performance.now();
+                    const frame_is_near = renders_in_worker && frame_is_scheduled && milliseconds_until_frame < READ_PART_MILLISECONDS_BEFORE_FRAME;
+                    if (!is_done && status !== gl.WAIT_FAILED) setTimeout(read_finish, 1);
+                    else if (is_done && frame_is_near) camera_read.part_waits_for_frame = true;
+                    else {
+                        if (is_done) {
+                            const part_byte_count = Math.min(READ_PART_BYTE_COUNT_MAX, byte_count - read_byte_count);
+                            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pack_buffer);
+                            try {
+                                gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, read_byte_count, memory_u8(), pointer + read_byte_count, part_byte_count);
+                            } catch {
+                                const pixels = new Uint8Array(part_byte_count);
+                                gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, read_byte_count, pixels);
+                                memory_u8().set(pixels, pointer + read_byte_count);
+                            }
+                            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+                            read_byte_count += part_byte_count;
+                        }
+                        if (is_done && read_byte_count < byte_count) camera_read.part_channel.port2.postMessage(null);
+                        else {
+                            if (is_done) gl.deleteSync(fence);
+                            wasm.instance.exports.platform__camera_image_read_finished(is_done);
+                            frame_request();
+                        }
+                    }
+                } catch (error) {
+                    error_send(`${error}\n${error.stack ?? ""}`);
+                }
+            };
+            camera_read.part_channel.port1.onmessage = read_finish;
+            setTimeout(read_finish, 1);
+        },
         js_camera_start: () => page_call("camera_start"),
         js_camera_still_take: () => page_call("camera_still_take"),
-        js_camera_stop: () => page_call("camera_stop"),
+        js_camera_stop: () => {
+            camera_frame_release(false);
+            page_call("camera_stop");
+        },
         js_file_write: (name_cstring, pointer, count) => {
             const bytes = memory_u8().slice(pointer, pointer + count);
             post({ kind: "call", name: "file_write", args: [read_cstring(name_cstring), bytes] }, [bytes.buffer]);
-        },
-        js_file_save_offer: (name_cstring, pointer, count) => {
-            const bytes = memory_u8().slice(pointer, pointer + count);
-            post({ kind: "call", name: "file_save_offer", args: [read_cstring(name_cstring), bytes] }, [bytes.buffer]);
         },
         js_clipboard_image_set: (pointer, width, height) => {
             const pixels = memory_u8().slice(pointer, pointer + width * height * 4);
             post({ kind: "call", name: "clipboard_image_set", args: [pixels, width, height] }, [pixels.buffer]);
         },
-        js_gesture_rectangle_set: (action, left, top, right, bottom) => page_call("gesture_rectangle_set", action, left, top, right, bottom),
         js_set_cursor_shape: shape => page_call("cursor_shape_set", shape),
         js_clipboard_text_set: (pointer, count) => page_call("clipboard_text_set", read_string(pointer, count)),
         js_text_input_set: (is_active, field_changed, left, top, right, bottom, flags) => page_call("text_input_set", is_active, field_changed, left, top, right, bottom, flags),
         js_window_title_set: (pointer, count) => page_call("window_title_set", read_string(pointer, count)),
         js_window_dark_set: is_dark => page_call("window_dark_set", is_dark),
+        js_webgl_context_is_lost: () => gl.isContextLost() || !gl.isBuffer(gl_buffer_that_exists_until_lost),
     } });
 
     const module_url = new URL(import.meta.url);
@@ -379,7 +471,7 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
     };
 
     const update_and_render = () => {
-        if (lane_ready_count < lane_started_count) return;
+        if (lane_ready_count < lane_started_count || gl.isContextLost()) return;
         if (canvas.width != viewport.width || canvas.height != viewport.height) {
             canvas.width = viewport.width;
             canvas.height = viewport.height;
@@ -391,16 +483,18 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
     };
     function frame() {
         frame_is_scheduled = false;
-        const start = performance.now();
-        frame_statistics.lateness_milliseconds_sum += Math.max(0, start - frame_wanted_time);
-        frame_timing_note(start);
+        frame_start_time = performance.now();
         try {
             update_and_render();
-            const work_milliseconds = performance.now() - start;
-            frame_statistics.work_milliseconds_sum += work_milliseconds;
-            frame_statistics.work_milliseconds_largest = Math.max(frame_statistics.work_milliseconds_largest, work_milliseconds);
+            const frame_count = wasm.instance.exports.platform__presented_frame_count();
+            if (frame_count !== presented_frame_count) presented_frame_note(frame_start_time);
+            presented_frame_count = frame_count;
         } catch (error) {
             error_send(`${error}\n${error.stack ?? ""}`);
+        }
+        if (camera_read.part_waits_for_frame) {
+            camera_read.part_waits_for_frame = false;
+            camera_read.part_channel.port2.postMessage(null);
         }
     }
 
@@ -408,6 +502,7 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
         try {
             switch (message.kind) {
                 case "frame_request": frame_request(); break;
+                case "display_refresh": display_refresh_time = message.time_since_epoch - performance.timeOrigin; break;
                 case "lane_ready": {
                     lane_ready_count += 1;
                     frame_request();
@@ -418,6 +513,10 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
                 } break;
                 case "preferences": {
                     exports.platform__preferences_set(message.flags);
+                    frame_request();
+                } break;
+                case "app_hidden": {
+                    exports.platform__app_hidden_set(message.is_hidden);
                     frame_request();
                 } break;
                 case "window_focus": {
@@ -483,8 +582,8 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
                     exports.platform__on_paste(written);
                     frame_request();
                 } break;
-                case "clipboard_image_result": {
-                    exports.platform__on_clipboard_image_result(message.result);
+                case "clipboard_result": {
+                    exports.platform__on_clipboard_result(message.result);
                     frame_request();
                 } break;
                 case "file_save_result": {
@@ -495,22 +594,19 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
                     exports.platform__camera_status_set(message.status);
                     frame_request();
                 } break;
+                case "camera_frame_direct": {
+                    camera_frame_release(false);
+                    camera_frame = message.frame;
+                    exports.platform__camera_frame_arrived(message.width, message.height, message.is_front_facing);
+                    frame_request();
+                } break;
                 case "camera_frame": {
-                    const camera_start_time = performance.now();
                     const { width, height, is_still, is_front_facing } = message;
-                    const pixels = new Uint8Array(message.pixels);
-                    const pointer = exports.platform__camera_buffer(width, height, false);
-                    memory_u8().set(pixels, pointer);
-                    exports.platform__camera_written(width, height, false, is_front_facing);
-                    if (is_still) {
-                        const still_pointer = exports.platform__camera_buffer(width, height, true);
-                        memory_u8().set(pixels, still_pointer);
-                        exports.platform__camera_written(width, height, true, is_front_facing);
-                    }
-                    frame_statistics.camera_milliseconds_sum += performance.now() - camera_start_time;
-                    frame_statistics.camera_frame_count += 1;
-                    frame_statistics.camera_path = message.path;
-                    post({ kind: "camera_frame_used", pixels: message.pixels }, [message.pixels]);
+                    const pointer = exports.platform__camera_buffer(width, height, is_still);
+                    memory_u8().set(new Uint8Array(message.pixels), pointer);
+                    exports.platform__camera_written(width, height, is_still, is_front_facing);
+                    if (is_still) post({ kind: "camera_frame_used", pixels: null });
+                    else post({ kind: "camera_frame_used", pixels: message.pixels }, [message.pixels]);
                     frame_request();
                 } break;
                 default: break;
@@ -523,6 +619,7 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
 
     exports.platform__preferences_set(preferences);
     exports.platform__start();
+    platform_is_started = true;
     frame_request();
     return receive;
 };
@@ -568,16 +665,43 @@ export async function start(container) {
     window.addEventListener("error", e => error_show(`${e.message} (${e.filename}:${e.lineno})`));
     window.addEventListener("unhandledrejection", e => error_show(`unhandled rejection: ${e.reason?.stack ?? e.reason}`));
 
+    const selection_style = document.createElement("style");
+    selection_style.textContent = `
+        * {
+            -webkit-user-select: none !important;
+            user-select: none !important;
+            -webkit-touch-callout: none !important;
+            -webkit-user-drag: none !important;
+            -webkit-tap-highlight-color: transparent !important;
+        }
+        input, textarea {
+            -webkit-user-select: text !important;
+            user-select: text !important;
+        }
+    `;
+    document.head.append(selection_style);
+
     const canvas = document.createElement("canvas");
     canvas.style.display = "block";
     canvas.style.width = "100%";
     canvas.style.height = "100%";
     canvas.style.outline = "none";
     canvas.style.touchAction = "none";
-    canvas.style.webkitUserSelect = "none";
-    canvas.style.webkitTouchCallout = "none";
     canvas.tabIndex = 0;
     container.append(canvas);
+
+    const is_webkit_with_touch = typeof GestureEvent !== "undefined" && navigator.maxTouchPoints > 0;
+    let touch_surface = null;
+    if (is_webkit_with_touch) {
+        touch_surface = document.createElement("div");
+        touch_surface.style.cssText = "position: fixed; inset: 0; overflow: scroll; overscroll-behavior: contain; touch-action: pan-x pan-y; scrollbar-width: none; outline: none;";
+        touch_surface.style.setProperty("-webkit-user-drag", "element", "important");
+        const touch_surface_content = document.createElement("div");
+        touch_surface_content.style.cssText = "width: 20000px; height: 20000px;";
+        touch_surface.append(touch_surface_content);
+        container.append(touch_surface);
+    }
+    const input_surface = touch_surface ?? canvas;
 
     const safe_area_probe = document.createElement("div");
     safe_area_probe.style.cssText = "position: fixed; left: 0; top: 0; width: 0; height: 0; visibility: hidden; pointer-events: none; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);";
@@ -587,10 +711,14 @@ export async function start(container) {
     text_input.setAttribute("autocorrect", "off");
     text_input.setAttribute("autocapitalize", "off");
     text_input.tabIndex = -1;
-    text_input.style.cssText = "position: fixed; left: 0; top: 0; width: 1px; height: 1px; margin: 0; padding: 0; border: 0; outline: none; resize: none; overflow: hidden; white-space: pre; opacity: 0; pointer-events: none;";
+    text_input.style.cssText = "position: fixed; left: 0; top: 0; width: 1px; height: 1px; margin: 0; padding: 0; border: 0; outline: none; resize: none; overflow: hidden; white-space: pre; opacity: 0; pointer-events: none; display: none;";
     container.append(text_input);
     container.append(safe_area_probe);
     let text_input_is_active = false;
+    const text_input_focus = () => {
+        text_input.style.display = "block";
+        text_input.focus({ preventScroll: true });
+    };
 
     // NOTE(felix): Must match App_Preference_* in base.h.
     const preference_queries = [
@@ -628,50 +756,48 @@ export async function start(container) {
         frame_is_new: false,
         frame_is_in_flight: false,
         still_is_from_video: false,
+        direct_is_usable: typeof VideoFrame !== "undefined",
     };
-    const camera_readback = { gl: null, texture: null, framebuffer: null, pack_buffer: null, pack_buffer_byte_count: 0, checked_size: "", check_result: "not checked", is_usable: true, result: "not run", upload_milliseconds: 0, wait_milliseconds: 0 };
+    const camera_readback = { gl: null, texture: null, framebuffer: null, pack_buffer: null, pack_buffer_byte_count: 0, is_usable: true };
     const camera_buffer_pool = [];
 
     let render_send = null;
-    const high_rate_scroller = document.createElement("div");
-    high_rate_scroller.style.cssText = "position: fixed; left: 0; top: 0; width: 2px; height: 2px; overflow: scroll; opacity: 0; pointer-events: none; scrollbar-width: none;";
-    const high_rate_scroller_content = document.createElement("div");
-    high_rate_scroller_content.style.cssText = "width: 2px; height: 8px;";
-    high_rate_scroller.append(high_rate_scroller_content);
-    container.append(high_rate_scroller);
-    let high_rate_scroll_timer = 0;
-    let high_rate_scroll_is_down = false;
-
-    const frame_rate_label = location.search.includes("fps") ? document.createElement("div") : null;
-    if (frame_rate_label !== null) {
-        frame_rate_label.style.cssText = "position: fixed; right: 4px; top: env(safe-area-inset-top); padding: 2px 6px; background: rgb(0 0 0 / 0.6); color: white; font: 12px ui-monospace, monospace; pointer-events: none; z-index: 10; white-space: pre-wrap; max-width: calc(100vw - 8px);";
-        container.append(frame_rate_label);
-    }
-
+    const DISPLAY_BOOST_SCROLL_DISTANCE = 200;
+    const display_boost_scroller = document.createElement("div");
+    display_boost_scroller.style.cssText = "position: fixed; left: 0; top: 0; width: 8px; height: 8px; overflow: scroll; pointer-events: none; scrollbar-width: none;";
+    const display_boost_scroller_content = document.createElement("div");
+    display_boost_scroller_content.style.cssText = `width: 8px; height: ${2 * DISPLAY_BOOST_SCROLL_DISTANCE}px; visibility: hidden;`;
+    display_boost_scroller.append(display_boost_scroller_content);
+    container.append(display_boost_scroller);
+    const display_boost = { is_active: false, frames_are_running: false, wanted_time: -Infinity, scroll_time: -Infinity, scroll_is_down: false };
+    const display_boost_update = refresh_time => {
+        const DISPLAY_BOOST_SCROLL_INTERVAL_MILLISECONDS = 250;
+        const DISPLAY_BOOST_RELEASE_MILLISECONDS = 300;
+        const now = performance.now();
+        if (display_boost.frames_are_running) display_boost.wanted_time = now;
+        display_boost.is_active = now - display_boost.wanted_time < DISPLAY_BOOST_RELEASE_MILLISECONDS;
+        if (display_boost.is_active) {
+            render_send({ kind: "display_refresh", time_since_epoch: performance.timeOrigin + refresh_time });
+            if (now - display_boost.scroll_time >= DISPLAY_BOOST_SCROLL_INTERVAL_MILLISECONDS) {
+                display_boost.scroll_time = now;
+                display_boost.scroll_is_down = !display_boost.scroll_is_down;
+                display_boost_scroller.scrollTo({ top: display_boost.scroll_is_down ? DISPLAY_BOOST_SCROLL_DISTANCE : 0, behavior: "smooth" });
+            }
+            requestAnimationFrame(display_boost_update);
+        }
+    };
+    const display_boost_start = () => {
+        display_boost.wanted_time = performance.now();
+        if (!display_boost.is_active) {
+            display_boost.is_active = true;
+            display_boost.scroll_time = -Infinity;
+            requestAnimationFrame(display_boost_update);
+        }
+    };
     const page_calls = {
         display_high_rate_set: is_wanted => {
-            clearInterval(high_rate_scroll_timer);
-            high_rate_scroll_timer = 0;
-            if (is_wanted) {
-                const HIGH_RATE_SCROLL_INTERVAL_MILLISECONDS = 150;
-                high_rate_scroll_timer = setInterval(() => {
-                    high_rate_scroll_is_down = !high_rate_scroll_is_down;
-                    high_rate_scroller.scrollTo({ top: high_rate_scroll_is_down ? 6 : 0, behavior: "smooth" });
-                }, HIGH_RATE_SCROLL_INTERVAL_MILLISECONDS);
-            }
-            if (frame_rate_label !== null) frame_rate_label.dataset.highRate = is_wanted ? "1" : "0";
-        },
-        frame_rate_show: statistics => {
-            if (frame_rate_label !== null) {
-                const lines = [
-                    `${statistics.frames_per_second} fps · ${statistics.renders_in_worker ? "worker" : "main thread"} · ${frame_rate_label.dataset.highRate === "1" ? "animating" : "idle"}`,
-                    `work ${statistics.work_milliseconds_average.toFixed(1)} ms average, ${statistics.work_milliseconds_largest.toFixed(1)} ms largest`,
-                    `timer late ${statistics.lateness_milliseconds_average.toFixed(1)} ms average`,
-                    `camera ${statistics.camera_frames_per_second} frames/s, ${statistics.camera_milliseconds_average.toFixed(1)} ms each, ${statistics.camera_path}`,
-                    `camera readback: ${camera_readback.result}`,
-                ];
-                frame_rate_label.textContent = lines.join(String.fromCharCode(10));
-            }
+            display_boost.frames_are_running = is_wanted;
+            if (is_wanted) display_boost_start();
         },
         page_background_set: color => {
             const css_color = `rgb(${color >>> 24} ${(color >>> 16) & 0xff} ${(color >>> 8) & 0xff})`;
@@ -690,40 +816,56 @@ export async function start(container) {
         camera_stop: () => camera_stop(),
         file_write: (name, bytes) => {
             console.assert(!name.includes("/") && !name.includes("\\"), "js_file_write: path separators forbidden in name", name);
-            const blob = new Blob([bytes]);
-            const a = document.createElement("a");
-            a.href = URL.createObjectURL(blob);
-            a.download = name;
-            a.click();
-            URL.revokeObjectURL(a.href);
+            const extension = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+            const types = { png: "image/png", jpg: "image/jpeg", bmp: "image/bmp", tga: "image/x-tga" };
+            const file = new File([bytes], name, { type: types[extension] ?? "application/octet-stream" });
+            const download = () => {
+                const a = document.createElement("a");
+                a.href = URL.createObjectURL(file);
+                a.download = file.name;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 0);
+                file_save_result_send(platform_result.done);
+            };
+            const save_refused = error => {
+                const needs_user_activation = error?.name === "NotAllowedError" || error?.name === "SecurityError";
+                if (needs_user_activation) download();
+                else file_save_result_send(result_from_error(error), error);
+            };
+            const can_share = navigator.canShare?.({ files: [file] }) === true;
+            if (window.showSaveFilePicker !== undefined) {
+                window.showSaveFilePicker({ suggestedName: file.name })
+                    .then(async handle => {
+                        const writable = await handle.createWritable();
+                        await writable.write(file);
+                        await writable.close();
+                        file_save_result_send(platform_result.done);
+                    })
+                    .catch(save_refused);
+            } else if (can_share) {
+                navigator.share({ files: [file] })
+                    .then(() => file_save_result_send(platform_result.done))
+                    .catch(save_refused);
+            } else download();
         },
         // NOTE(felix): Must match Cursor_Shape in base.h.
         cursor_shape_set: shape => {
-            canvas.style.cursor = ["", "none", "col-resize", "row-resize", "nwse-resize", "nesw-resize", "text"][shape];
+            input_surface.style.cursor = ["", "none", "col-resize", "row-resize", "nwse-resize", "nesw-resize", "text"][shape];
         },
-        file_save_offer: (name, bytes) => {
-            const extension = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
-            const types = { png: "image/png", jpg: "image/jpeg", bmp: "image/bmp", tga: "image/x-tga" };
-            offered_file = new File([bytes], name, { type: types[extension] ?? "application/octet-stream" });
-        },
-        clipboard_image_set: async (pixels, width, height) => {
-            const image_canvas = new OffscreenCanvas(width, height);
-            image_canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(pixels.buffer), width, height), 0, 0);
-            const blob = await image_canvas.convertToBlob({ type: "image/png" });
-            if (clipboard_image_resolve !== null) {
-                clipboard_image_resolve(blob);
-                clipboard_image_resolve = null;
-            } else {
-                navigator.clipboard.write([new ClipboardItem({ "image/png": blob })])
-                    .then(() => clipboard_image_result_send(platform_result.done))
-                    .catch(error => clipboard_image_result_send(platform_result.failed, error));
-            }
-        },
-        gesture_rectangle_set: (action, left, top, right, bottom) => {
-            gesture_rectangles[action] = right > left && bottom > top ? { left, top, right, bottom } : null;
+        clipboard_image_set: (pixels, width, height) => {
+            const can_write = typeof ClipboardItem !== "undefined" && navigator.clipboard?.write !== undefined;
+            if (can_write) {
+                const image_canvas = new OffscreenCanvas(width, height);
+                image_canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(pixels.buffer), width, height), 0, 0);
+                navigator.clipboard.write([new ClipboardItem({ "image/png": image_canvas.convertToBlob({ type: "image/png" }) })])
+                    .then(() => clipboard_result_send(platform_result.done))
+                    .catch(error => clipboard_result_send(platform_result.failed, error));
+            } else clipboard_result_send(platform_result.failed, "no ClipboardItem");
         },
         clipboard_text_set: text => {
-            navigator.clipboard.writeText(text).catch(error => console.warn("clipboard write refused:", error));
+            navigator.clipboard.writeText(text)
+                .then(() => clipboard_result_send(platform_result.done))
+                .catch(error => clipboard_result_send(platform_result.failed, error));
         },
         // NOTE(felix): Must match App_Text_Input_Flag_* in base.h.
         text_input_set: (is_active, field_changed, left, top, right, bottom, flags) => {
@@ -745,12 +887,13 @@ export async function start(container) {
                 const had_focus = document.activeElement === text_input;
                 text_input.blur();
                 text_input.value = "";
+                text_input.style.display = "none";
                 if (had_focus && !is_active) canvas.focus({ preventScroll: true });
             }
             if (is_active && !text_input_is_active) {
                 text_input_is_active = true;
                 text_input.value = "";
-                text_input.focus({ preventScroll: true });
+                text_input_focus();
             }
         },
         window_title_set: text => {
@@ -784,6 +927,7 @@ export async function start(container) {
             case "camera_frame_used": {
                 const CAMERA_BUFFER_POOL_CAPACITY = 3;
                 if (message.pixels instanceof ArrayBuffer && camera_buffer_pool.length < CAMERA_BUFFER_POOL_CAPACITY) camera_buffer_pool.push(message.pixels);
+                if (message.direct_has_failed) camera.direct_is_usable = false;
                 camera.frame_is_in_flight = false;
                 camera_send();
             } break;
@@ -803,45 +947,21 @@ export async function start(container) {
         camera.context.drawImage(source, 0, 0, width, height);
         return camera.context.getImageData(0, 0, width, height).data.buffer;
     };
-    const camera_readback_check = (source, width, height, buffer) => {
-        const reference = new Uint8Array(camera_image_data_read(source, width, height));
-        const readback = new Uint8Array(buffer);
-        const SAMPLE_COUNT = 4096;
-        const pixel_count = width * height;
-        let aligned_difference_sum = 0;
-        let rotated_difference_sum = 0;
-        const channel_bias_sums = [0, 0, 0];
-        for (let sample = 0; sample < SAMPLE_COUNT; sample += 1) {
-            const pixel = Math.floor(sample * pixel_count / SAMPLE_COUNT);
-            const offset = pixel * 4;
-            const rotated_offset = (pixel_count - 1 - pixel) * 4;
-            for (let channel = 0; channel < 3; channel += 1) {
-                const signed_difference = readback[offset + channel] - reference[offset + channel];
-                aligned_difference_sum += Math.abs(signed_difference);
-                channel_bias_sums[channel] += signed_difference;
-                rotated_difference_sum += Math.abs(readback[offset + channel] - reference[rotated_offset + channel]);
-            }
-        }
-        const aligned_difference = aligned_difference_sum / (SAMPLE_COUNT * 3);
-        const rotated_difference = rotated_difference_sum / (SAMPLE_COUNT * 3);
-        const channel_biases = channel_bias_sums.map(sum => (sum / SAMPLE_COUNT).toFixed(1)).join(" ");
-        const EXACT_DIFFERENCE_MAX = 6;
-        const COLOUR_DIFFERENCE_MAX = 20;
-        const is_exact = aligned_difference <= EXACT_DIFFERENCE_MAX;
-        const is_aligned_with_colour_difference = aligned_difference <= COLOUR_DIFFERENCE_MAX && aligned_difference < 0.5 * rotated_difference;
-        const matches = is_exact || is_aligned_with_colour_difference;
-        camera_readback.check_result = `${matches ? "matches" : "differs from"} image data at ${width}x${height}: difference ${aligned_difference.toFixed(1)}, rotated ${rotated_difference.toFixed(1)}, bias rgb ${channel_biases}`;
-        return matches;
-    };
-    const camera_frame_send = (pixels, path, width, height, is_still) => {
+    const camera_frame_send = (pixels, width, height, is_still) => {
         camera.frame_is_in_flight = true;
-        render_send({ kind: "camera_frame", pixels, path, width, height, is_still, is_front_facing: camera.is_front_facing }, [pixels]);
+        render_send({ kind: "camera_frame", pixels, width, height, is_still, is_front_facing: camera.is_front_facing }, [pixels]);
     };
-    const camera_image_data_send = (source, width, height, is_still) => camera_frame_send(camera_image_data_read(source, width, height), "image data", width, height, is_still);
-    // NOTE(felix): Safari ignores copyTo's format option and gives VideoFrames without the rotation the video element applies, so camera pixels come from a WebGL upload of the video. getImageData allocates about 8 MB per frame, and a synchronous readPixels stalls the main thread, so the readback goes through a pixel pack buffer and a fence into pooled buffers.
+    const camera_image_data_send = (source, width, height, is_still) => camera_frame_send(camera_image_data_read(source, width, height), width, height, is_still);
+    const camera_readback_stop = () => {
+        const context_is_lost = camera_readback.gl !== null && camera_readback.gl.isContextLost();
+        if (!context_is_lost) camera_readback.is_usable = false;
+        camera_readback.gl = null;
+        camera_readback.pack_buffer_byte_count = 0;
+    };
     const camera_write = (source, width, height, is_still) => {
         const byte_count = width * height * 4;
         let readback_is_started = false;
+        // NOTE(felix): Confirm if this is really worth it for battery and heat.
         if (camera_readback.is_usable) {
             try {
                 if (camera_readback.gl === null) {
@@ -859,20 +979,15 @@ export async function start(container) {
                     camera_readback.gl = gl;
                 }
                 const gl = camera_readback.gl;
-                if (gl === null) {
-                    camera_readback.result = "no WebGL2 OffscreenCanvas";
-                    camera_readback.is_usable = false;
-                } else {
-                    const upload_start_time = performance.now();
+                if (gl === null) camera_readback_stop();
+                else {
                     gl.bindTexture(gl.TEXTURE_2D, camera_readback.texture);
                     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
                     gl.bindFramebuffer(gl.FRAMEBUFFER, camera_readback.framebuffer);
                     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, camera_readback.texture, 0);
                     const framebuffer_is_complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-                    if (!framebuffer_is_complete) {
-                        camera_readback.result = "framebuffer incomplete";
-                        camera_readback.is_usable = false;
-                    } else {
+                    if (!framebuffer_is_complete) camera_readback_stop();
+                    else {
                         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, camera_readback.pack_buffer);
                         if (camera_readback.pack_buffer_byte_count !== byte_count) {
                             gl.bufferData(gl.PIXEL_PACK_BUFFER, byte_count, gl.STREAM_READ);
@@ -882,13 +997,11 @@ export async function start(container) {
                         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
                         const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
                         gl.flush();
-                        const upload_milliseconds = performance.now() - upload_start_time;
-                        const wait_start_time = performance.now();
                         const generation = camera.generation;
                         camera.frame_is_in_flight = true;
                         readback_is_started = true;
                         const readback_finish = () => {
-                            const status = gl.clientWaitSync(fence, 0, 0);
+                            const status = fence === null ? gl.WAIT_FAILED : gl.clientWaitSync(fence, 0, 0);
                             const is_done = status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED;
                             if (!is_done && status !== gl.WAIT_FAILED) setTimeout(readback_finish, 1);
                             else {
@@ -902,22 +1015,12 @@ export async function start(container) {
                                 gl.bindBuffer(gl.PIXEL_PACK_BUFFER, camera_readback.pack_buffer);
                                 gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, new Uint8Array(buffer));
                                 gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-                                let readback_is_usable = status !== gl.WAIT_FAILED && gl.getError() === gl.NO_ERROR;
-                                if (!readback_is_usable) camera_readback.result = "readback failed";
+                                const readback_is_usable = status !== gl.WAIT_FAILED && gl.getError() === gl.NO_ERROR;
                                 const camera_is_unchanged = generation === camera.generation && camera.video === source;
-                                const needs_check = readback_is_usable && camera_is_unchanged && camera_readback.checked_size !== `${width}x${height}`;
-                                if (needs_check) {
-                                    readback_is_usable = camera_readback_check(source, width, height, buffer);
-                                    if (readback_is_usable) camera_readback.checked_size = `${width}x${height}`;
-                                }
-                                const SMOOTHING = 0.1;
-                                camera_readback.upload_milliseconds += SMOOTHING * (upload_milliseconds - camera_readback.upload_milliseconds);
-                                camera_readback.wait_milliseconds += SMOOTHING * (performance.now() - wait_start_time - camera_readback.wait_milliseconds);
-                                camera_readback.result = `${camera_readback.check_result}; upload ${camera_readback.upload_milliseconds.toFixed(1)} ms, wait ${camera_readback.wait_milliseconds.toFixed(1)} ms`;
                                 camera.frame_is_in_flight = false;
-                                if (!readback_is_usable) camera_readback.is_usable = false;
+                                if (!readback_is_usable) camera_readback_stop();
                                 if (camera_is_unchanged) {
-                                    if (readback_is_usable) camera_frame_send(buffer, "gl readback", width, height, is_still);
+                                    if (readback_is_usable) camera_frame_send(buffer, width, height, is_still);
                                     else camera_image_data_send(source, width, height, is_still);
                                 }
                             }
@@ -926,8 +1029,8 @@ export async function start(container) {
                     }
                 }
             } catch (error) {
-                camera_readback.result = `threw ${error}`;
-                camera_readback.is_usable = false;
+                console.warn("camera readback failed:", error);
+                camera_readback_stop();
             }
         }
         if (!readback_is_started) camera_image_data_send(source, width, height, is_still);
@@ -940,7 +1043,19 @@ export async function start(container) {
             camera.frame_is_new = false;
             const is_still = camera.still_is_from_video;
             camera.still_is_from_video = false;
-            camera_write(video, video.videoWidth, video.videoHeight, is_still);
+            let is_sent_direct = false;
+            if (camera.direct_is_usable && !is_still) {
+                try {
+                    const frame = new VideoFrame(video);
+                    render_send({ kind: "camera_frame_direct", frame, width: video.videoWidth, height: video.videoHeight, is_front_facing: camera.is_front_facing }, [frame]);
+                    camera.frame_is_in_flight = true;
+                    is_sent_direct = true;
+                } catch (error) {
+                    console.warn("camera frames go through the CPU:", error);
+                    camera.direct_is_usable = false;
+                }
+            }
+            if (!is_sent_direct) camera_write(video, video.videoWidth, video.videoHeight, is_still);
             if (!camera.is_running) {
                 camera.is_running = true;
                 camera_status_send(camera_status.running);
@@ -1017,7 +1132,11 @@ export async function start(container) {
                 if (height_max > 0) settings.imageHeight = Math.round(height_max * shrink);
                 return image_capture.takePhoto(settings);
             }).then(blob => createImageBitmap(blob)).then(bitmap => {
-                if (generation === camera.generation) camera_write(bitmap, bitmap.width, bitmap.height, true);
+                if (generation === camera.generation) {
+                    camera_image_data_send(bitmap, bitmap.width, bitmap.height, true);
+                    camera.canvas.width = 0;
+                    camera.canvas.height = 0;
+                }
                 bitmap.close();
             }).catch(error => {
                 console.warn("takePhoto failed, so the still is a video frame:", error);
@@ -1071,89 +1190,123 @@ export async function start(container) {
         target.addEventListener("blur", window_focus_send);
     }
     window_focus_send();
+    const app_hidden_send = () => render_send({ kind: "app_hidden", is_hidden: document.hidden });
+    document.addEventListener("visibilitychange", app_hidden_send);
+    app_hidden_send();
     window.addEventListener("blur", () => render_send({ kind: "keys_release" }));
 
-    // NOTE(felix): Must match Platform_Result and Platform_Gesture_Action in base.h.
+    // NOTE(felix): Must match Platform_Result in base.h.
     const platform_result = { done: 1, cancelled: 2, failed: 3 };
-    const gesture_action = { copy_image: 0, save_file: 1 };
-    const gesture_rectangles = [null, null];
-    let gesture_action_pressed = -1;
-    let clipboard_image_resolve = null;
-    let offered_file = null;
-    const clipboard_image_result_send = (result, error) => {
-        if (error !== undefined) console.warn("clipboard image write refused:", error);
-        render_send({ kind: "clipboard_image_result", result });
+    const clipboard_result_send = (result, error) => {
+        if (error !== undefined) console.warn("clipboard write refused:", error);
+        render_send({ kind: "clipboard_result", result });
     };
     const file_save_result_send = (result, error) => {
         if (error !== undefined && result === platform_result.failed) console.warn("file save failed:", error);
         render_send({ kind: "file_save_result", result });
     };
     const result_from_error = error => error?.name === "AbortError" ? platform_result.cancelled : platform_result.failed;
-    const gesture_action_at = position => gesture_rectangles.findIndex(r => r !== null && r.left <= position.x && position.x < r.right && r.top <= position.y && position.y < r.bottom);
-    const gesture_action_run = action => {
-        if (action === gesture_action.copy_image) {
-            const can_write = typeof ClipboardItem !== "undefined" && navigator.clipboard?.write !== undefined;
-            if (can_write) {
-                const blob = new Promise(resolve => { clipboard_image_resolve = resolve; });
-                navigator.clipboard.write([new ClipboardItem({ "image/png": blob })])
-                    .then(() => clipboard_image_result_send(platform_result.done))
-                    .catch(error => clipboard_image_result_send(platform_result.failed, error));
-            } else clipboard_image_result_send(platform_result.failed, "no ClipboardItem");
-        }
-        if (action === gesture_action.save_file && offered_file !== null) {
-            const file = offered_file;
-            const can_share = navigator.canShare?.({ files: [file] }) === true;
-            if (window.showSaveFilePicker !== undefined) {
-                window.showSaveFilePicker({ suggestedName: file.name })
-                    .then(async handle => {
-                        const writable = await handle.createWritable();
-                        await writable.write(file);
-                        await writable.close();
-                        file_save_result_send(platform_result.done);
-                    })
-                    .catch(error => file_save_result_send(result_from_error(error), error));
-            } else if (can_share) {
-                navigator.share({ files: [file] })
-                    .then(() => file_save_result_send(platform_result.done))
-                    .catch(error => file_save_result_send(result_from_error(error), error));
-            } else {
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(file);
-                a.download = file.name;
-                a.click();
-                setTimeout(() => URL.revokeObjectURL(a.href), 0);
-                file_save_result_send(platform_result.done);
-            }
-        }
-    };
 
-    const pointer_position = e => {
+    const pointer_position = (e, is_touch) => {
         const rect = canvas.getBoundingClientRect();
-        hover_is_supported = e.pointerType !== "touch";
+        hover_is_supported = !is_touch;
         return { x: (e.clientX - rect.left) * devicePixelRatio, y: (e.clientY - rect.top) * devicePixelRatio, hover_is_supported };
     };
-    canvas.addEventListener("pointermove", e => render_send({ kind: "mouse_move", ...pointer_position(e) }));
-    canvas.addEventListener("pointerdown", e => {
-        gesture_action_pressed = gesture_action_at(pointer_position(e));
-        canvas.setPointerCapture(e.pointerId);
-        render_send({ kind: "mouse_down", button: e.button, ...pointer_position(e) });
-        if (text_input_is_active) {
-            e.preventDefault();
-            text_input.focus({ preventScroll: true });
+    const is_from_touch_surface = e => touch_surface !== null && e.pointerType === "touch";
+    input_surface.addEventListener("pointermove", e => {
+        if (!is_from_touch_surface(e)) {
+            const is_touch = e.pointerType === "touch";
+            render_send({ kind: "mouse_move", ...pointer_position(e, is_touch) });
         }
     });
-    const mouse_up = e => render_send({ kind: "mouse_up", button: Math.max(e.button, 0) });
-    canvas.addEventListener("pointerup", e => {
-        const action = gesture_action_at(pointer_position(e));
-        if (action >= 0 && action === gesture_action_pressed) gesture_action_run(action);
-        gesture_action_pressed = -1;
-        mouse_up(e);
+    input_surface.addEventListener("pointerdown", e => {
+        if (!is_from_touch_surface(e)) {
+            const is_touch = e.pointerType === "touch";
+            if (is_touch) display_boost_start();
+            input_surface.setPointerCapture(e.pointerId);
+            render_send({ kind: "mouse_down", button: e.button, ...pointer_position(e, is_touch) });
+            if (text_input_is_active) {
+                e.preventDefault();
+                text_input.focus({ preventScroll: true });
+            } else if (touch_surface !== null) {
+                e.preventDefault();
+                canvas.focus({ preventScroll: true });
+            }
+        }
     });
-    canvas.addEventListener("pointercancel", mouse_up);
-    for (const target of [canvas, text_input]) target.addEventListener("contextmenu", e => e.preventDefault());
-    canvas.addEventListener("touchstart", e => e.preventDefault(), { passive: false });
+    input_surface.addEventListener("pointerup", e => {
+        if (!is_from_touch_surface(e)) render_send({ kind: "mouse_up", button: Math.max(e.button, 0) });
+    });
+    input_surface.addEventListener("pointercancel", e => {
+        if (!is_from_touch_surface(e)) render_send({ kind: "mouse_up", button: Math.max(e.button, 0) });
+    });
+    for (const target of [input_surface, text_input]) target.addEventListener("contextmenu", e => e.preventDefault());
+    if (touch_surface === null) canvas.addEventListener("touchstart", e => e.preventDefault(), { passive: false });
+    else {
+        const TOUCH_NONE = -1;
+        let touch_id = TOUCH_NONE;
+        const touch_find = e => [...e.changedTouches].find(touch => touch.identifier === touch_id);
+        const touch_surface_center = () => {
+            touch_surface.scrollLeft = (touch_surface.scrollWidth - touch_surface.clientWidth) / 2;
+            touch_surface.scrollTop = (touch_surface.scrollHeight - touch_surface.clientHeight) / 2;
+        };
+        const touch_surface_stop = () => {
+            touch_surface.style.overflow = "hidden";
+            touch_surface_center();
+            requestAnimationFrame(() => { touch_surface.style.overflow = "scroll"; });
+        };
+        const TAP_MILLISECONDS_MAX = 500;
+        const TAP_DISTANCE_MAX = 45;
+        const touch_start = { x: 0, y: 0, time: -Infinity };
+        let last_tap_time = -Infinity;
+        const is_near = (touch, place) => Math.hypot(touch.clientX - place.x, touch.clientY - place.y) < TAP_DISTANCE_MAX;
+        touch_surface.addEventListener("touchstart", e => {
+            const first_touch = e.changedTouches[0];
+            const follows_tap = e.timeStamp - last_tap_time < TAP_MILLISECONDS_MAX;
+            const may_select_text = follows_tap || e.touches.length > 1;
+            if (may_select_text && e.cancelable) e.preventDefault();
+            if (touch_id === TOUCH_NONE) {
+                const touch = first_touch;
+                touch_id = touch.identifier;
+                Object.assign(touch_start, { x: touch.clientX, y: touch.clientY, time: e.timeStamp });
+                display_boost_start();
+                render_send({ kind: "mouse_down", button: 0, ...pointer_position(touch, true) });
+            }
+        }, { passive: false });
+        touch_surface.addEventListener("touchmove", e => {
+            const touch = touch_find(e);
+            if (touch !== undefined) {
+                render_send({ kind: "mouse_move", ...pointer_position(touch, true) });
+            }
+        }, { passive: true });
+        touch_surface.addEventListener("touchend", e => {
+            if (e.cancelable) e.preventDefault();
+            const touch = touch_find(e);
+            if (touch !== undefined) {
+                const is_tap = e.timeStamp - touch_start.time < TAP_MILLISECONDS_MAX && is_near(touch, touch_start);
+                last_tap_time = is_tap ? e.timeStamp : -Infinity;
+                touch_id = TOUCH_NONE;
+                render_send({ kind: "mouse_up", button: 0 });
+                touch_surface_stop();
+            }
+        }, { passive: false });
+        touch_surface.addEventListener("touchcancel", e => {
+            if (touch_find(e) !== undefined) {
+                touch_id = TOUCH_NONE;
+                render_send({ kind: "mouse_up", button: 0 });
+                touch_surface_stop();
+            }
+        }, { passive: true });
+        touch_surface_center();
+        new ResizeObserver(() => { if (touch_id === TOUCH_NONE) touch_surface_center(); }).observe(touch_surface);
+    }
+    document.addEventListener("dragstart", e => e.preventDefault());
     document.addEventListener("selectstart", e => { if (e.target !== text_input) e.preventDefault(); });
-    canvas.addEventListener("wheel", e => {
+    document.addEventListener("selectionchange", () => {
+        const selection = document.getSelection();
+        if (document.activeElement !== text_input && selection.rangeCount > 0) selection.removeAllRanges();
+    });
+    input_surface.addEventListener("wheel", e => {
         const has_focus = document.activeElement === canvas || document.activeElement === text_input;
         if (has_focus) {
             e.preventDefault();
