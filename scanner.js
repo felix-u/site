@@ -515,8 +515,8 @@ const render_side_start = async ({ canvas, main_time_origin, viewport, preferenc
                     exports.platform__preferences_set(message.flags);
                     frame_request();
                 } break;
-                case "app_hidden": {
-                    exports.platform__app_hidden_set(message.is_hidden);
+                case "window_hidden": {
+                    exports.platform__window_hidden_set(message.is_hidden);
                     frame_request();
                 } break;
                 case "window_focus": {
@@ -695,7 +695,6 @@ export async function start(container) {
     if (is_webkit_with_touch) {
         touch_surface = document.createElement("div");
         touch_surface.style.cssText = "position: fixed; inset: 0; overflow: scroll; overscroll-behavior: contain; touch-action: pan-x pan-y; scrollbar-width: none; outline: none;";
-        touch_surface.style.setProperty("-webkit-user-drag", "element", "important");
         const touch_surface_content = document.createElement("div");
         touch_surface_content.style.cssText = "width: 20000px; height: 20000px;";
         touch_surface.append(touch_surface_content);
@@ -1190,9 +1189,9 @@ export async function start(container) {
         target.addEventListener("blur", window_focus_send);
     }
     window_focus_send();
-    const app_hidden_send = () => render_send({ kind: "app_hidden", is_hidden: document.hidden });
-    document.addEventListener("visibilitychange", app_hidden_send);
-    app_hidden_send();
+    const window_hidden_send = () => render_send({ kind: "window_hidden", is_hidden: document.hidden });
+    document.addEventListener("visibilitychange", window_hidden_send);
+    window_hidden_send();
     window.addEventListener("blur", () => render_send({ kind: "keys_release" }));
 
     // NOTE(felix): Must match Platform_Result in base.h.
@@ -1255,20 +1254,11 @@ export async function start(container) {
             touch_surface_center();
             requestAnimationFrame(() => { touch_surface.style.overflow = "scroll"; });
         };
-        const TAP_MILLISECONDS_MAX = 500;
-        const TAP_DISTANCE_MAX = 45;
-        const touch_start = { x: 0, y: 0, time: -Infinity };
-        let last_tap_time = -Infinity;
-        const is_near = (touch, place) => Math.hypot(touch.clientX - place.x, touch.clientY - place.y) < TAP_DISTANCE_MAX;
         touch_surface.addEventListener("touchstart", e => {
-            const first_touch = e.changedTouches[0];
-            const follows_tap = e.timeStamp - last_tap_time < TAP_MILLISECONDS_MAX;
-            const may_select_text = follows_tap || e.touches.length > 1;
-            if (may_select_text && e.cancelable) e.preventDefault();
+            if (e.cancelable) e.preventDefault();
             if (touch_id === TOUCH_NONE) {
-                const touch = first_touch;
+                const touch = e.changedTouches[0];
                 touch_id = touch.identifier;
-                Object.assign(touch_start, { x: touch.clientX, y: touch.clientY, time: e.timeStamp });
                 display_boost_start();
                 render_send({ kind: "mouse_down", button: 0, ...pointer_position(touch, true) });
             }
@@ -1283,8 +1273,6 @@ export async function start(container) {
             if (e.cancelable) e.preventDefault();
             const touch = touch_find(e);
             if (touch !== undefined) {
-                const is_tap = e.timeStamp - touch_start.time < TAP_MILLISECONDS_MAX && is_near(touch, touch_start);
-                last_tap_time = is_tap ? e.timeStamp : -Infinity;
                 touch_id = TOUCH_NONE;
                 render_send({ kind: "mouse_up", button: 0 });
                 touch_surface_stop();
